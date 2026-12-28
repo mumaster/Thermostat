@@ -1,0 +1,373 @@
+# Ketel-ESP32: OpenTherm controller at the Remeha Avanta 28c.
+# Design: docs/ketel-esp32-design.md   Plan: docs/superpowers/plans/2026-11-08-ketel-esp32.md
+#
+# Board: NodeMCU ESP-32S, 38 pins (CP2102, USB-C). Pins checked on the board labels:
+#   DomoticX OpenTherm Master V2: OUT -> GPIO18 (in_pin), IN <- GPIO19 (out_pin), 3V3, GND
+#   2x DS18B20 pipe sensors:      data -> GPIO23, 4.7 kOhm from GPIO23 to 3V3
+
+substitutions:
+  name: ketel-esp32
+  # Fallback timings (docs/ketel-esp32-design.md, "Fallback"). Shorten only for a bench test.
+  link_timeout_ms: "180000"  # 3 min without screen data = contact lost
+  hold_ms: "3600000"         # then hold the last setpoint for 60 min, then off
+
+esphome:
+  name: ${name}
+  friendly_name: Ketel
+  includes:
+    - ketel/ketel_logic.h
+  on_boot:
+    priority: -100
+    then:
+      - climate.control:
+          id: woonkamer_pid
+          mode: HEAT
+
+esp32:
+  board: esp32dev
+
+logger:
+
+api:
+  reboot_timeout: 0s  # heating must not depend on Home Assistant
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+globals:
+  - id: screen_seen
+    type: bool
+    initial_value: "false"
+  - id: screen_rx_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: extra_seen
+    type: bool
+    initial_value: "false"
+  - id: extra_set_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: pid_fraction
+    type: float
+    initial_value: "0"
+  - id: pid_seq  # counts PID outputs, so the logic can tell a fresh one
+    type: uint32_t
+    initial_value: "0"
+  - id: uit_onthouden  # "Uit" survives a reboot, even without the screen
+    type: bool
+    restore_value: true
+    initial_value: "false"
+
+# Direct link with the wall screen, no Home Assistant needed.
+udp:
+
+packet_transport:
+  platform: udp
+  encryption: !secret packet_transport_key
+  rolling_code_enable: true
+  ping_pong_enable: true
+  ping_pong_recycle_time: 60s  # status goes false after 2 x this
+  sensors:
+    - id: regelmodus_code
+      broadcast_id: regelmodus
+    - id: ketel_counter
+      broadcast_id: ketel_teller
+  binary_sensors:
+    - id: vlam
+      broadcast_id: vlam
+    - id: cv_actief
+      broadcast_id: cv_actief
+  providers:
+    - name: woonkamer-scherm
+      encryption: !secret packet_transport_key
+
+opentherm:
+  id: ot_hub
+  in_pin: GPIO18   # adapter OUT
+  out_pin: GPIO19  # adapter IN
+  ch_enable: true
+  dhw_enable: true  # hot tap water is never blocked
+
+number:
+  # Flow setpoint sent to the boiler. 0 = no heating demand.
+  # Written by the control logic, never by hand.
+  - platform: opentherm
+    t_set:
+      id: t_set_nr
+      name: Ketel setpoint
+      internal: true
+      min_value: 0
+      max_value: 80
+      initial_value: 0
+      restore_value: false
+
+  - platform: template
+    id: max_aanvoer
+    name: Max aanvoertemperatuur
+    unit_of_measurement: "°C"
+    min_value: 40
+    max_value: 80
+    step: 1
+    initial_value: 70
+    restore_value: true
+    optimistic: true
+  - platform: template
+    id: max_retour
+    name: Max retourtemperatuur
+    unit_of_measurement: "°C"
+    min_value: 40
+    max_value: 60
+    step: 1
+    initial_value: 55
+    restore_value: true
+    optimistic: true
+  # Heat demand from HA for other rooms (Zigbee knobs later). Water temperature in °C,
+  # 0 = none. Counts only for 15 min after HA last wrote it.
+  - platform: template
+    id: extra_warmtevraag
+    name: Extra warmtevraag
+    unit_of_measurement: "°C"
+    min_value: 0
+    max_value: 80
+    step: 1
+    initial_value: 0
+    restore_value: false
+    optimistic: true
+    on_value:
+      - lambda: |-
+          id(extra_seen) = true;
+          id(extra_set_ms) = millis();
+
+switch:
+  - platform: template
+    id: retourbegrenzer
+    name: Retourbegrenzer
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+button:
+  - platform: template
+    name: PID autotune
+    on_press:
+      - climate.pid.autotune: woonkamer_pid
+
+output:
+  # The PID's heat output, 0..1. The control logic turns it into a flow setpoint.
+  - platform: template
+    id: pid_out
+    type: float
+    write_action:
+      - lambda: |-
+          id(pid_fraction) = state;
+          id(pid_seq)++;
+
+climate:
+  # Internal: the screen's "Gewenste temperatuur" is the only source of the target.
+  - platform: pid
+    id: woonkamer_pid
+    name: Woonkamer verwarming
+    internal: true
+    sensor: kamer_temp
+    default_target_temperature: 20
+    heat_output: pid_out
+    control_parameters:
+      kp: 0.4
+      ki: 0.004
+
+text_sensor:
+  - platform: template
+    id: regelmodus_tekst
+    name: Regelmodus
+    update_interval: never
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          static ketel::Controller controller;
+          ketel::Settings s;
+          if (!std::isnan(id(max_aanvoer).state)) s.max_flow_c = id(max_aanvoer).state;
+          if (!std::isnan(id(max_retour).state)) s.max_return_c = id(max_retour).state;
+          s.return_limiter_on = id(retourbegrenzer).state;
+          s.link_timeout_ms = ${link_timeout_ms};
+          s.hold_ms = ${hold_ms};
+
+          ketel::Inputs in{};
+          in.now_ms = millis();
+          in.screen_seen = id(screen_seen);
+          in.screen_rx_ms = id(screen_rx_ms);
+          in.room_c = id(kamer_temp).state;
+          in.target_c = id(doel_temp).state;
+          in.pid_fraction = id(pid_fraction);
+          in.pid_seq = id(pid_seq);
+          in.uit_restored = id(uit_onthouden);
+          in.extra_seen = id(extra_seen);
+          in.extra_set_ms = id(extra_set_ms);
+          in.extra_c = id(extra_warmtevraag).state;
+          float ret = id(retour_leiding).state;
+          if (std::isnan(ret)) ret = id(t_retour_ketel).state;
+          in.return_c = ret;
+
+          const ketel::Result r = controller.update(in, s);
+
+          if (r.t_set_c != id(t_set_nr).state) {
+            auto call = id(t_set_nr).make_call();
+            call.set_value(r.t_set_c);
+            call.perform();
+          }
+          if (r.reset_pid) id(woonkamer_pid).reset_integral_term();
+          if (r.uit != id(uit_onthouden)) id(uit_onthouden) = r.uit;
+
+          const float mode_code = static_cast<float>(static_cast<uint8_t>(r.mode));
+          if (id(regelmodus_code).state != mode_code) id(regelmodus_code).publish_state(mode_code);
+          if (id(regelmodus_tekst).state != ketel::mode_name(r.mode))
+            id(regelmodus_tekst).publish_state(ketel::mode_name(r.mode));
+          if (id(gevraagde_aanvoer).state != r.t_set_c) id(gevraagde_aanvoer).publish_state(r.t_set_c);
+
+  # The OpenTherm hub stops for good on an internal timer error. Restart then,
+  # but not within 5 min of boot, so a persistent fault can't cause a fast reboot loop.
+  - interval: 60s
+    then:
+      - lambda: |-
+          if (id(ot_hub).is_failed() && millis() > 300000) {
+            ESP_LOGE("ketel", "OpenTherm hub failed, rebooting");
+            App.safe_reboot();
+          }
+
+one_wire:
+  - platform: gpio
+    pin: GPIO23
+
+sensor:
+  # --- Received from the wall screen ---
+  - platform: packet_transport
+    provider: woonkamer-scherm
+    id: kamer_temp
+    remote_id: kamer_temp
+    name: Kamertemperatuur (scherm)
+    internal: false
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+  - platform: packet_transport
+    provider: woonkamer-scherm
+    id: doel_temp
+    remote_id: doel_temp
+    name: Gewenste temperatuur (scherm)
+    internal: false
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    on_value:
+      - if:
+          condition:
+            lambda: return x >= 15 && x != id(woonkamer_pid).target_temperature;
+          then:
+            - climate.control:
+                id: woonkamer_pid
+                target_temperature: !lambda return x;
+  # Changes with every broadcast from the screen: proof the link is alive.
+  - platform: packet_transport
+    provider: woonkamer-scherm
+    id: scherm_teller
+    remote_id: scherm_teller
+    on_value:
+      - lambda: |-
+          if (std::isnan(x)) return;  // packet_transport sends NaN when the ping times out
+          id(screen_seen) = true;
+          id(screen_rx_ms) = millis();
+
+  # --- Control state, for HA and the screen ---
+  - platform: template
+    id: regelmodus_code
+    internal: true
+    update_interval: never
+  - platform: template
+    id: gevraagde_aanvoer
+    name: Gevraagde aanvoertemperatuur
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    name: PID uitgang
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(pid_fraction) * 100.0f;
+  # Changes on every broadcast, so the screen can tell each packet is new.
+  - platform: template
+    id: ketel_counter
+    internal: true
+    update_interval: 15s
+    lambda: |-
+      static uint32_t count = 0;
+      return (float) (count++ % 1000000);
+
+  # --- Read from the boiler. Values the Avanta doesn't answer get removed after the first run. ---
+  - platform: opentherm
+    t_boiler:
+      id: t_aanvoer_ketel
+      name: Aanvoer ketel
+    t_ret:
+      id: t_retour_ketel
+      name: Retour ketel
+    rel_mod_level:
+      id: modulatie
+      name: Modulatie
+    ch_pressure:
+      id: cv_druk
+      name: CV waterdruk
+    t_dhw:
+      id: t_warmwater
+      name: Warmwater temperatuur
+
+  # --- Pipe sensors. Replace index with the addresses from the first boot log. ---
+  - platform: dallas_temp
+    id: aanvoer_leiding
+    name: Aanvoer leiding
+    index: 0
+    update_interval: 30s
+  - platform: dallas_temp
+    id: retour_leiding
+    name: Retour leiding
+    index: 1
+    update_interval: 30s
+
+  - platform: template
+    id: delta_t
+    name: Delta T
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      const float a = id(aanvoer_leiding).state, r = id(retour_leiding).state;
+      if (std::isnan(a) || std::isnan(r)) return NAN;
+      return a - r;
+
+binary_sensor:
+  - platform: packet_transport
+    provider: woonkamer-scherm
+    type: status
+    name: Scherm verbinding
+
+  - platform: opentherm
+    flame_on:
+      id: vlam
+      name: Vlam
+    ch_active:
+      id: cv_actief
+      name: CV actief
+    dhw_active:
+      id: ww_actief
+      name: Warm water actief
+    fault_indication:
+      id: storing
+      name: Ketel storing

@@ -1,0 +1,20 @@
+# Gitignore settings for ESPHome
+# This is an example and may include too much for your use-case.
+# You can modify this file to suit your needs.
+/.esphome/
+/secrets.yaml
+
+# Not for GitHub (local only)
+secrets.yaml
+.DS_Store
+__pycache__/
+# Dump of the board's whole flash; may hold device data
+/t5s3_factory_backup.bin
+# Superseded copies
+/*.before-*.yaml
+/housing/v1/
+/housing/v2_before_pins/
+/housing/v3_before_radar_snug/
+/housing/older_previews/
+# Third-party datasheets
+/housing/datasheets/

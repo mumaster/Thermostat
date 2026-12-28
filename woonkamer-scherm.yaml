@@ -1,0 +1,440 @@
+# Woonkamerscherm: LilyGO T5-4.7 S3 ("T5 4.7 Plus", hardware V2.3/V2.4)
+#
+# Uses the corrected pins, NOT section 4 of the PDF manual:
+#   I2C (BME280, SCD40)  SDA GPIO18, SCL GPIO17   set by the board package below
+#   LD2410C radar        RX GPIO15, TX GPIO16     SD card cannot be used
+#   EC11 encoder         A GPIO48, B GPIO39, SW GPIO45
+#
+# Parts that are not wired yet show "--" on the screen and log a warning.
+#
+# SHOWCASE LAYOUT: time, sensors and target temperature are real. The weather
+# (icons, temperatures, rain line) and the GFT label are DEMO values in the
+# display lambda below, because they have no data source yet.
+# The previous layout is in woonkamer-scherm.before-redesign.yaml.
+
+substitutions:
+  name: woonkamer-scherm
+  # x, y, width, height of the "Gewenst 21.5°" / "Uit" line (baseline y=275).
+  target_area: "28, 222, 500, 70"
+  text_glyphs: " 0123456789.,:%-°–abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+esphome:
+  name: ${name}
+  friendly_name: Woonkamer scherm
+  min_version: 2026.3.0
+  platformio_options:
+    upload_speed: 921600
+    board_build.arduino.memory_type: qio_opi
+    board_build.flash_mode: qio
+  on_boot:
+    priority: 1100  # before the I2C bus (1000)
+    then:
+      # The switched 3V3 rail that powers the sensors is only enabled when the
+      # display driver starts, after I2C. An unpowered sensor holds SCL low, so
+      # write the driver's own startup value to the 74HCT4094 here first.
+      - lambda: |-
+          const int data_pin = 13, clock_pin = 12, strobe_pin = 0;
+          // OE, MODE, SCAN (PWR_EN), STV, NEG, POS, SMPS disable, LE
+          const bool bits[8] = {false, false, true, true, false, false, true, false};
+          pinMode(data_pin, OUTPUT);
+          pinMode(clock_pin, OUTPUT);
+          pinMode(strobe_pin, OUTPUT);
+          digitalWrite(strobe_pin, LOW);
+          for (bool bit : bits) {
+            digitalWrite(clock_pin, LOW);
+            digitalWrite(data_pin, bit ? HIGH : LOW);
+            digitalWrite(clock_pin, HIGH);
+          }
+          digitalWrite(strobe_pin, HIGH);
+          delay(50);
+
+# Board settings copied from github://hbast/lilygo_t5_47_plus/packages/board.yaml@v1.0.0
+# (min_version and platformio_options are under esphome: above).
+# The display driver is a local copy in components/ that adds partial_update()
+# (fast refresh of one rectangle), so the GitHub package is no longer used.
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [lilygo_t5_47_plus]
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  cpu_frequency: 240MHz
+  flash_size: 16MB
+  framework:
+    type: arduino
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+i2c:
+  id: lilygo_t5_47_plus_i2c
+  sda: GPIO18
+  scl: GPIO17
+  frequency: 400kHz
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  reboot_timeout: 0s  # don't restart when no client is connected; a restart wipes the sensor values on screen
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+time:
+  - platform: homeassistant
+    id: ha_time
+  # Keeps the clock working when Home Assistant isn't connected
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Amsterdam
+
+# Direct link with the ketel-esp32 at the boiler, no Home Assistant needed.
+# See docs/ketel-esp32-design.md, "Link with the screen".
+udp:
+
+packet_transport:
+  platform: udp
+  encryption: !secret packet_transport_key
+  rolling_code_enable: true
+  ping_pong_enable: true
+  ping_pong_recycle_time: 60s  # status goes false after 2 x this
+  sensors:
+    - id: room_temperature
+      broadcast_id: kamer_temp
+    - id: target_temperature_shared
+      broadcast_id: doel_temp
+    - id: screen_counter
+      broadcast_id: scherm_teller
+  providers:
+    - name: ketel-esp32
+      encryption: !secret packet_transport_key
+
+uart:
+  id: radar_uart
+  rx_pin: GPIO16
+  tx_pin: GPIO15
+  baud_rate: 256000
+  parity: NONE
+  stop_bits: 1
+
+ld2410:
+  id: radar
+  uart_id: radar_uart
+
+sensor:
+  - platform: bme280_i2c
+    i2c_id: lilygo_t5_47_plus_i2c
+    address: 0x76  # some BME280 modules use 0x77
+    update_interval: 60s
+    temperature:
+      name: Temperatuur
+      id: room_temperature
+      filters:
+        # A stuck BME280 stops publishing but keeps its old value, which would be
+        # re-sent to the ketel forever. After 3 min without a reading, send NaN.
+        - timeout: 3min
+    humidity:
+      name: Luchtvochtigheid
+      id: room_humidity
+    pressure:
+      name: Luchtdruk
+      id: room_pressure
+
+  - platform: scd4x
+    i2c_id: lilygo_t5_47_plus_i2c
+    update_interval: 60s
+    co2:
+      name: CO2
+      id: room_co2
+
+  # --- Shared with the ketel-esp32 ---
+  # packet_transport can't share a number, so mirror the target in a sensor.
+  - platform: template
+    id: target_temperature_shared
+    internal: true
+    update_interval: 15s
+    lambda: return id(target_temperature).state;
+  # Changes on every broadcast, so the ketel can tell each packet is new.
+  - platform: template
+    id: screen_counter
+    internal: true
+    update_interval: 15s
+    lambda: |-
+      static uint32_t count = 0;
+      return (float) (count++ % 1000000);
+
+  # --- Received from the ketel-esp32. No screen UI yet: that waits for the mockup round. ---
+  - platform: packet_transport
+    provider: ketel-esp32
+    id: ketel_mode
+    remote_id: regelmodus
+  - platform: packet_transport
+    provider: ketel-esp32
+    id: ketel_counter
+    remote_id: ketel_teller
+
+  - platform: rotary_encoder
+    name: Draaiknop
+    id: encoder
+    internal: true
+    pin_a:
+      number: GPIO48
+      mode:
+        input: true
+        pullup: true
+    pin_b:
+      number: GPIO39
+      mode:
+        input: true
+        pullup: true
+    on_clockwise:
+      - number.increment:
+          id: target_temperature
+          cycle: false
+    on_anticlockwise:
+      - number.decrement:
+          id: target_temperature
+          cycle: false
+
+binary_sensor:
+  - platform: packet_transport
+    provider: ketel-esp32
+    id: ketel_flame
+    remote_id: vlam
+  - platform: packet_transport
+    provider: ketel-esp32
+    id: ketel_heating
+    remote_id: cv_actief
+  - platform: packet_transport
+    provider: ketel-esp32
+    type: status
+    name: Ketel verbinding
+    id: ketel_link
+
+  - platform: ld2410
+    ld2410_id: radar
+    has_target:
+      name: Aanwezigheid
+      id: presence
+      on_press:
+        - script.execute: refresh_on_presence
+
+  - platform: gpio
+    name: Draaiknop drukknop
+    pin:
+      number: GPIO45
+      ignore_strapping_warning: true  # flash voltage is fixed at 3.3V by eFuse on this board
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 50ms  # ignore short glitches; a real press lasts much longer
+    on_press:
+      - script.execute: refresh_after_input
+
+number:
+  - platform: template
+    name: Gewenste temperatuur
+    id: target_temperature
+    unit_of_measurement: "°C"
+    icon: mdi:thermostat
+    min_value: 14.5  # 14.5 = "Uit": heating off (summer, holiday)
+    max_value: 28
+    step: 0.5
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    on_value:
+      # Restoring the saved value at startup also fires this; the display's own first update covers that.
+      - if:
+          condition:
+            lambda: return millis() > 10000;
+          then:
+            - script.execute: refresh_target
+
+script:
+  # Knob turned: refresh only the "Gewenst" line. The whole frame is still
+  # rendered, but only this rectangle flashes. A full refresh follows 10 s
+  # after the last turn, to clear the faint line the partial update leaves.
+  - id: refresh_target
+    mode: restart
+    then:
+      - delay: 150ms  # collect a quick burst of clicks into one refresh
+      - lambda: id(epaper).partial_update(${target_area});
+      - script.execute: full_refresh_after_knob
+
+  # Partial updates leave faint lines. 10 s after the last knob turn, do one
+  # full refresh to clean the whole screen (each turn restarts the timer).
+  - id: full_refresh_after_knob
+    mode: restart
+    then:
+      - delay: 10s
+      - component.update: epaper
+
+  # Every refresh flashes the whole panel, so wait until the knob stops moving.
+  - id: refresh_after_input
+    mode: restart
+    then:
+      - delay: 1500ms
+      - component.update: epaper
+
+  # Walking past should not flash the panel more than once a minute.
+  - id: refresh_on_presence
+    mode: single
+    then:
+      - component.update: epaper
+      - delay: 60s
+
+font:
+  - file: "gfonts://Figtree@600"
+    id: font_temp
+    size: 208
+    bpp: 4
+    glyphs: "0123456789.-°"
+  - file: "gfonts://Figtree@600"
+    id: font_clock
+    size: 56
+    bpp: 4
+    glyphs: "0123456789:-"
+  - file: "gfonts://Figtree@500"
+    id: font_goal
+    size: 44
+    bpp: 4
+    glyphs: "${text_glyphs}"
+  - file: "gfonts://Figtree@600"
+    id: font_weather_temp
+    size: 44
+    bpp: 4
+    glyphs: "0123456789-°"
+  - file: "gfonts://Figtree@500"
+    id: font_text
+    size: 40
+    bpp: 4
+    glyphs: "${text_glyphs}"
+  - file: "gfonts://Figtree@600"
+    id: font_text_bold
+    size: 40
+    bpp: 4
+    glyphs: "${text_glyphs}"
+  - file: "gfonts://Figtree@500"
+    id: font_hour
+    size: 36
+    bpp: 4
+    glyphs: "0123456789-"
+
+# 44 x 44 px. The panel driver treats a bright pixel as ink, so these are white on black.
+image:
+  - { file: icons/rain.png, id: icon_rain, type: GRAYSCALE }
+  - { file: icons/cloud.png, id: icon_cloud, type: GRAYSCALE }
+  - { file: icons/moon.png, id: icon_moon, type: GRAYSCALE }
+  - { file: icons/drop.png, id: icon_drop, type: GRAYSCALE }
+  - { file: icons/gas.png, id: icon_gas, type: GRAYSCALE }
+  - { file: icons/dial.png, id: icon_dial, type: GRAYSCALE }
+  - { file: icons/bin.png, id: icon_bin, type: GRAYSCALE }
+  - { file: icons/good.png, id: icon_good, type: GRAYSCALE }
+  - { file: icons/ok.png, id: icon_ok, type: GRAYSCALE }
+  - { file: icons/bad.png, id: icon_bad, type: GRAYSCALE }
+
+display:
+  - platform: lilygo_t5_47_plus
+    id: epaper
+    update_interval: 300s
+    full_refresh_every: 20   # partial updates before a full one clears ghosting
+    partial_clear_cycles: 2  # black/white flashes per partial update; raise if old digits stay visible
+    lambda: |-
+      it.fill(COLOR_OFF);
+
+      // Marks: 0 good, 1 at its limit, 2 bad
+      auto draw_mark = [&](int y, int level) {
+        if (level == 0) it.image(620, y, id(icon_good));
+        else if (level == 1) it.image(620, y, id(icon_ok));
+        else it.image(620, y, id(icon_bad));
+      };
+
+      auto now = id(ha_time).now();
+      if (!now.is_valid()) now = id(sntp_time).now();
+      const bool time_ok = now.is_valid();
+
+      // --- Indoor temperature and target ---
+      if (isnan(id(room_temperature).state)) {
+        it.print(30, 198, id(font_temp), TextAlign::BASELINE_LEFT, "--");
+      } else {
+        it.printf(30, 198, id(font_temp), TextAlign::BASELINE_LEFT, "%.1f°", id(room_temperature).state);
+      }
+      if (id(target_temperature).state < 15) {
+        it.print(36, 275, id(font_goal), TextAlign::BASELINE_LEFT, "Uit");
+      } else {
+        it.printf(36, 275, id(font_goal), TextAlign::BASELINE_LEFT, "Gewenst %.1f°", id(target_temperature).state);
+      }
+
+      // --- Time and date ---
+      if (time_ok) {
+        static const char *const days[] = {"zo", "ma", "di", "wo", "do", "vr", "za"};
+        static const char *const months[] = {"jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"};
+        it.strftime(924, 82, id(font_clock), TextAlign::BASELINE_RIGHT, "%H:%M", now);
+        it.printf(924, 133, id(font_text), TextAlign::BASELINE_RIGHT, "%s %d %s",
+                  days[now.day_of_week - 1], now.day_of_month, months[now.month - 1]);
+      } else {
+        it.print(924, 82, id(font_clock), TextAlign::BASELINE_RIGHT, "--:--");
+      }
+
+      // --- DEMO: bin collection label ---
+      it.image(556, 47, id(icon_bin));
+      it.print(610, 82, id(font_text), TextAlign::BASELINE_LEFT, "GFT");
+
+      // --- Humidity ---
+      it.image(880, 156, id(icon_drop));
+      if (isnan(id(room_humidity).state)) {
+        it.print(868, 191, id(font_text), TextAlign::BASELINE_RIGHT, "--");
+      } else {
+        const float hum = roundf(id(room_humidity).state);
+        it.printf(868, 191, id(font_text), TextAlign::BASELINE_RIGHT, "%.0f%%", hum);
+        draw_mark(156, (hum >= 40 && hum <= 60) ? 0 : ((hum >= 30 && hum <= 70) ? 1 : 2));
+      }
+
+      // --- CO2 ---
+      it.image(880, 206, id(icon_gas));
+      if (isnan(id(room_co2).state)) {
+        it.print(868, 241, id(font_text), TextAlign::BASELINE_RIGHT, "-- ppm");
+      } else {
+        const float co2 = id(room_co2).state;
+        it.printf(868, 241, id(font_text), TextAlign::BASELINE_RIGHT, "%.0f ppm", co2);
+        draw_mark(206, co2 <= 800 ? 0 : (co2 <= 1200 ? 1 : 2));
+      }
+
+      // --- Pressure, no mark ---
+      it.image(880, 256, id(icon_dial));
+      if (isnan(id(room_pressure).state)) {
+        it.print(868, 291, id(font_text), TextAlign::BASELINE_RIGHT, "-- hPa");
+      } else {
+        it.printf(868, 291, id(font_text), TextAlign::BASELINE_RIGHT, "%.0f hPa", id(room_pressure).state);
+      }
+
+      // --- DEMO: weather for the next 12 hours. Hours follow the clock, the rest is made up. ---
+      const int start_hour = time_ok ? now.hour : 14;
+      it.printf(36, 351, id(font_text_bold), TextAlign::BASELINE_LEFT, "Regen tot %02d:00", (start_hour + 5) % 24);
+      static const int demo_temps[] = {11, 10, 8, 7};
+      for (int i = 0; i < 4; i++) {
+        const int x = 36 + i * 222;
+        it.printf(x, 402, id(font_hour), TextAlign::BASELINE_LEFT, "%02d", (start_hour + i * 3) % 24);
+        it.printf(x, 501, id(font_weather_temp), TextAlign::BASELINE_LEFT, "%d°", demo_temps[i]);
+      }
+      for (int i = 0; i < 12; i++) {
+        const int x = 36 + i * 74;
+        if (i < 5) it.image(x, 414, id(icon_rain));
+        else if (i < 8) it.image(x, 414, id(icon_cloud));
+        else it.image(x, 414, id(icon_moon));
+      }
