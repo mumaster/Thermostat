@@ -47,12 +47,12 @@ It replaces the Remeha iSense thermostat.
 
 ## Wiring and pins
 
-ESPHome's `in_pin` is the ESP input, wired to the adapter's **OUT**. `out_pin` is the ESP output, wired to the adapter's **IN**.
+ESPHome's `in_pin` is the ESP input, wired to the adapter's **IN**. `out_pin` is the ESP output, wired to the adapter's **OUT**. This adapter is labelled from the ESP's side (confirmed on the boiler, 2026-12-29); wired the other way round, the boiler never replies.
 
 | From | To (ESP32 pin, board label) | Note |
 |---|---|---|
-| Adapter OUT | GPIO18 (P18) | ESPHome `in_pin` |
-| Adapter IN | GPIO19 (P19) | ESPHome `out_pin` |
+| Adapter IN | GPIO18 (P18) | ESPHome `in_pin` |
+| Adapter OUT | GPIO19 (P19) | ESPHome `out_pin` |
 | Adapter GND | GND (pin next to P19) | |
 | Adapter 3V3 | 3V3 (other row, antenna-end corner) | |
 | Adapter OT1/OT2 | Boiler OpenTherm terminals | Where the iSense wire is now. Either polarity works. |
@@ -156,7 +156,7 @@ The independent review of the firmware led to these additions. They tighten the 
 - **ESP unplugged and ESP rebooting:** the boiler must stop heating, not go to full heat. The OpenTherm spec lets a boiler treat a low line with no messages for 5 s as "heat on". Watch the boiler for a few minutes in both cases.
   - Do this test first, right after the first successful OpenTherm contact, while the iSense is still on hand. Don't rely on the ketel ESP until it passes **(my call)**.
   - Pass: within 5 minutes of unplugging the USB, or during a reboot or OTA update, the boiler shows no heating demand and the burner doesn't start for heating. The ESP and the adapter share one USB supply, so "unplugged" covers both losing power together **(my call)**.
-  - If it fails, first fix: add a resistor on GPIO19 that holds the adapter's IN at the OpenTherm idle level while the ESP boots or has no power, after checking the adapter's circuit. ESPHome holds `out_pin` HIGH when idle, so this is most likely a **pull-up to 3V3** (check the adapter's polarity first). If that isn't enough, stop and decide with the user (relay in the OpenTherm loop, or a lower maximum flow temperature in the boiler's own menu) **(my call)**.
+  - If it fails, first fix: add a resistor on GPIO19 that holds the adapter's OUT terminal (its transmit input) at the OpenTherm idle level while the ESP boots or has no power, after checking the adapter's circuit. ESPHome holds `out_pin` HIGH when idle, so this is most likely a **pull-up to 3V3** (check the adapter's polarity first). If that isn't enough, stop and decide with the user (relay in the OpenTherm loop, or a lower maximum flow temperature in the boiler's own menu) **(my call)**.
 - Tap water works in every mode.
 - The Avanta's own frost protection: check the boiler manual for how it behaves with no heating demand.
 - Voltage at the screen under load (see Installation).
