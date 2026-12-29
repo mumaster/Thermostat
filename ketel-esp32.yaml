@@ -2,7 +2,8 @@
 # Design: docs/ketel-esp32-design.md   Plan: docs/superpowers/plans/2026-11-08-ketel-esp32.md
 #
 # Board: NodeMCU ESP-32S, 38 pins (CP2102, USB-C). Pins checked on the board labels:
-#   DomoticX OpenTherm Master V2: OUT -> GPIO18 (in_pin), IN <- GPIO19 (out_pin), 3V3, GND
+#   DomoticX OpenTherm Master V2: IN -> GPIO18 (in_pin), OUT <- GPIO19 (out_pin), 3V3, GND
+#   (this adapter is labelled from the ESP's side: its IN goes to the ESP input)
 #   2x DS18B20 pipe sensors:      data -> GPIO23, 4.7 kOhm from GPIO23 to 3V3
 
 substitutions:
@@ -90,8 +91,8 @@ packet_transport:
 
 opentherm:
   id: ot_hub
-  in_pin: GPIO18   # adapter OUT
-  out_pin: GPIO19  # adapter IN
+  in_pin: GPIO18   # adapter IN
+  out_pin: GPIO19  # adapter OUT
   ch_enable: true
   dhw_enable: true  # hot tap water is never blocked
 
